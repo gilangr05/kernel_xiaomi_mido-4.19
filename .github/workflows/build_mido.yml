@@ -31,6 +31,55 @@ jobs:
       - name: Integrate KernelSU Next (Commit 7ccf6147 / 33553)
         run: |
           curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/7ccf6147/kernel/setup.sh" | bash -s 7ccf6147
+          python3 - << 'PYEOF'
+          import re
+
+          p = 'drivers/kernelsu/infra/file_wrapper.c'
+          with open(p, 'r', encoding='utf-8') as f:
+              s = f.read()
+
+          if '#include <linux/version.h>' not in s:
+              s = '#include <linux/version.h>\n' + s
+
+          def wrap_func_containing(src, needle, cond):
+              idx = src.find(needle)
+              if idx == -1:
+                  return src
+              start = src.rfind('\nstatic ', 0, idx)
+              start = 0 if start == -1 else start + 1
+              brace_open = src.find('{', start)
+              depth = 0
+              end = -1
+              for i in range(brace_open, len(src)):
+                  if src[i] == '{':
+                      depth += 1
+                  elif src[i] == '}':
+                      depth -= 1
+                      if depth == 0:
+                          end = i + 1
+                          break
+              assert end != -1, f"Gagal menemukan akhir fungsi untuk {needle}"
+              block = src[start:end]
+              return src[:start] + f"#if {cond}\n{block}\n#endif" + src[end:]
+
+          s = wrap_func_containing(s, '->iopoll(', 'LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)')
+          s = re.sub(
+              r'([ \t]*p->ops\.iopoll\s*=[^;]+;)',
+              r'#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)\n\1\n#endif',
+              s, count=1
+          )
+
+          s = wrap_func_containing(s, 'remap_file_range(', 'LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)')
+          s = re.sub(
+              r'([ \t]*p->ops\.remap_file_range\s*=[^;]+;)',
+              r'#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)\n\1\n#endif',
+              s, count=1
+          )
+
+          with open(p, 'w', encoding='utf-8') as f:
+              f.write(s)
+          print("OK: Patch kompatibilitas Linux 4.19 untuk file_wrapper.c berhasil!")
+          PYEOF
 
       - name: Integrate SUSFS Core (for BreneSUSFS)
         run: |
