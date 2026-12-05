@@ -5,7 +5,7 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - name: Free Disk Space
         run: |
@@ -54,7 +54,7 @@ jobs:
         run: |
           export ARCH=arm64
           export PATH="$HOME/clang/bin:$PATH"
-          make O=out ARCH=arm64 vendor/msm8953-perf_defconfig vendor/mi8953.config
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 vendor/msm8953-perf_defconfig vendor/mi8953.config
           ./scripts/config --file out/.config \
             -e KSU \
             -e KSU_SUSFS \
@@ -71,7 +71,7 @@ jobs:
             -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
             -e KSU_SUSFS_OPEN_REDIRECT \
             -e NOMOUNT
-          make O=out ARCH=arm64 olddefconfig
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
 
       - name: Compile Kernel
         run: |
@@ -79,6 +79,8 @@ jobs:
           export PATH="$HOME/clang/bin:$PATH"
           make -j$(nproc --all) O=out \
             ARCH=arm64 \
+            LLVM=1 \
+            LLVM_IAS=1 \
             CC=clang \
             LD=ld.lld \
             AR=llvm-ar \
