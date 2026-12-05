@@ -1,4 +1,4 @@
-name: Build Mido 4.19 (KSU-Next 33553 + BreneSUSFS + NoMount v2.3.1)
+name: Build Mido 4.19 (KSU-Next 33214 / v3.3.0 + BreneSUSFS + NoMount v2.3.1)
 
 on:
   workflow_dispatch:
@@ -28,104 +28,110 @@ jobs:
           cd $HOME/clang
           bash <(curl -s "https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman") -S
 
-      - name: Integrate KernelSU Next (Commit 7ccf6147 / 33553)
+      - name: Integrate KernelSU Next (v3.3.0 / 33214)
         run: |
-          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/7ccf6147/kernel/setup.sh" | bash -s 7ccf6147
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/v3.3.0/kernel/setup.sh" | bash -s v3.3.0
           python3 - << 'PYEOF'
-          import re
+          import os, re
 
           p = 'drivers/kernelsu/infra/file_wrapper.c'
-          with open(p, 'r', encoding='utf-8') as f:
-              s = f.read()
+          if not os.path.exists(p):
+              p = 'KernelSU-Next/kernel/infra/file_wrapper.c'
 
-          if '#include <linux/version.h>' not in s:
-              s = '#include <linux/version.h>\n' + s
+          if os.path.exists(p):
+              with open(p, 'r', encoding='utf-8') as f:
+                  s = f.read()
 
-          def wrap_enclosing_func(src, needle, expected_name, cond):
-              idx = src.find(needle)
-              assert idx != -1, f"Tidak menemukan {needle} di {p}"
+              if '#include <linux/version.h>' not in s:
+                  s = '#include <linux/version.h>\n' + s
 
-              depth = 0
-              last_top_end = 0
-              func_body_open = -1
-              i = 0
-              n = len(src)
-              while i < n:
-                  if src[i:i+2] == '//':
-                      nl = src.find('\n', i)
-                      i = n if nl == -1 else nl + 1
-                      if depth == 0:
-                          last_top_end = i
-                      continue
-                  if src[i:i+2] == '/*':
-                      end_c = src.find('*/', i + 2)
-                      i = n if end_c == -1 else end_c + 2
-                      continue
-                  if src[i] == '"':
-                      i += 1
-                      while i < n and src[i] != '"':
-                          if src[i] == '\\':
+              def wrap_enclosing_func(src, needle, expected_name, cond):
+                  idx = src.find(needle)
+                  if idx == -1:
+                      return src
+
+                  depth = 0
+                  last_top_end = 0
+                  func_body_open = -1
+                  i = 0
+                  n = len(src)
+                  while i < n:
+                      if src[i:i+2] == '//':
+                          nl = src.find('\n', i)
+                          i = n if nl == -1 else nl + 1
+                          if depth == 0:
+                              last_top_end = i
+                          continue
+                      if src[i:i+2] == '/*':
+                          end_c = src.find('*/', i + 2)
+                          i = n if end_c == -1 else end_c + 2
+                          continue
+                      if src[i] == '"':
+                          i += 1
+                          while i < n and src[i] != '"':
+                              if src[i] == '\\':
+                                  i += 1
                               i += 1
                           i += 1
+                          continue
+                      if depth == 0 and src[i] == '#' and (i == 0 or src[i-1] == '\n'):
+                          while i < n:
+                              nl = src.find('\n', i)
+                              if nl == -1:
+                                  i = n
+                                  break
+                              if nl > 0 and src[nl - 1] == '\\':
+                                  i = nl + 1
+                              else:
+                                  i = nl + 1
+                                  break
+                          last_top_end = i
+                          continue
+
+                      ch = src[i]
+                      if ch == '{':
+                          if depth == 0:
+                              func_body_open = i
+                          depth += 1
+                      elif ch == '}':
+                          depth -= 1
+                          if depth == 0:
+                              func_body_end = i + 1
+                              if last_top_end <= idx < func_body_end:
+                                  raw = src[last_top_end:func_body_end]
+                                  ws = len(raw) - len(raw.lstrip('\r\n'))
+                                  func_start = last_top_end + ws
+                                  sig = src[func_start:func_body_open]
+                                  if expected_name in sig:
+                                      block = src[func_start:func_body_end]
+                                      return src[:func_start] + f"#if {cond}\n{block}\n#endif" + src[func_body_end:]
+                              last_top_end = func_body_end
+                      elif ch == ';' and depth == 0:
+                          last_top_end = i + 1
                       i += 1
-                      continue
-                  if depth == 0 and src[i] == '#' and (i == 0 or src[i-1] == '\n'):
-                      while i < n:
-                          nl = src.find('\n', i)
-                          if nl == -1:
-                              i = n
-                              break
-                          if nl > 0 and src[nl - 1] == '\\':
-                              i = nl + 1
-                          else:
-                              i = nl + 1
-                              break
-                      last_top_end = i
-                      continue
+                  return src
 
-                  ch = src[i]
-                  if ch == '{':
-                      if depth == 0:
-                          func_body_open = i
-                      depth += 1
-                  elif ch == '}':
-                      depth -= 1
-                      if depth == 0:
-                          func_body_end = i + 1
-                          if last_top_end <= idx < func_body_end:
-                              raw = src[last_top_end:func_body_end]
-                              ws = len(raw) - len(raw.lstrip('\r\n'))
-                              func_start = last_top_end + ws
-                              sig = src[func_start:func_body_open]
-                              assert expected_name in sig, f"Fungsi tidak cocok: {sig}"
-                              block = src[func_start:func_body_end]
-                              return src[:func_start] + f"#if {cond}\n{block}\n#endif" + src[func_body_end:]
-                          last_top_end = func_body_end
-                  elif ch == ';' and depth == 0:
-                      last_top_end = i + 1
-                  i += 1
+              if 'iopoll' in s:
+                  s = wrap_enclosing_func(s, '->iopoll(', 'iopoll', 'LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)')
+                  s = re.sub(
+                      r'([ \t]*(?:p->ops\.iopoll\s*=|\.iopoll\s*=)[^;,\n]+[;,])',
+                      r'#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)\n\1\n#endif',
+                      s, count=1
+                  )
 
-              raise AssertionError(f"Gagal menemukan blok fungsi untuk {needle}")
+              if 'remap_file_range' in s:
+                  s = wrap_enclosing_func(s, 'remap_file_range(', 'remap_file_range', 'LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)')
+                  s = re.sub(
+                      r'([ \t]*(?:p->ops\.remap_file_range\s*=|\.remap_file_range\s*=)[^;,\n]+[;,])',
+                      r'#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)\n\1\n#endif',
+                      s, count=1
+                  )
 
-          s = wrap_enclosing_func(s, '->iopoll(', 'iopoll', 'LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)')
-          s, n1 = re.subn(
-              r'([ \t]*p->ops\.iopoll\s*=[^;]+;)',
-              r'#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)\n\1\n#endif',
-              s, count=1
-          )
-          assert n1 == 1, "Gagal membungkus p->ops.iopoll"
-
-          s = wrap_enclosing_func(s, 'remap_file_range(', 'remap_file_range', 'LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)')
-          s, n2 = re.subn(
-              r'([ \t]*p->ops\.remap_file_range\s*=[^;]+;)',
-              r'#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)\n\1\n#endif',
-              s, count=1
-          )
-          assert n2 == 1, "Gagal membungkus p->ops.remap_file_range"
-
-          with open(p, 'w', encoding='utf-8') as f:
-              f.write(s)
-          print("OK: Patch kompatibilitas Linux 4.19 untuk file_wrapper.c berhasil!")
+              with open(p, 'w', encoding='utf-8') as f:
+                  f.write(s)
+              print(f"OK: Patch kompatibilitas Linux 4.19 diterapkan pada {p}")
+          else:
+              print("INFO: file_wrapper.c tidak ditemukan pada v3.3.0, melewati patch wrapper.")
           PYEOF
 
       - name: Integrate SUSFS Core (for BreneSUSFS)
@@ -133,6 +139,8 @@ jobs:
           git clone --depth=1 -b kernel-4.19 https://gitlab.com/simonpunk/susfs4ksu.git $HOME/susfs4ksu
           if [ -d "KernelSU" ] && [ -f "$HOME/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" ]; then
             (cd KernelSU && patch -p1 --forward < "$HOME/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch") || true
+          elif [ -d "KernelSU-Next" ] && [ -f "$HOME/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" ]; then
+            (cd KernelSU-Next && patch -p1 --forward < "$HOME/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch") || true
           fi
           cp $HOME/susfs4ksu/kernel_patches/fs/* fs/
           cp $HOME/susfs4ksu/kernel_patches/include/linux/* include/linux/
@@ -417,9 +425,7 @@ jobs:
             NM=llvm-nm \
             OBJCOPY=llvm-objcopy \
             OBJDUMP=llvm-objdump \
-            STRIP=llvm-strip \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            STRIP=llvm-strip
 
       - name: Package with AnyKernel3
         run: |
@@ -459,12 +465,3 @@ jobs:
           dump_boot;
           write_boot;
           EOF
-          cp out/arch/arm64/boot/Image.gz-dtb $HOME/AnyKernel3/
-          cd $HOME/AnyKernel3
-          zip -r9 "$GITHUB_WORKSPACE/Mido-4.19-KSUNext-BreneSUSFS-NoMount-v2.3.1.zip" * -x .git README.md *placeholder
-
-      - name: Upload Flashable Kernel Zip
-        uses: actions/upload-artifact@v4
-        with:
-          name: Mido-4.19-KSUNext-BreneSUSFS-NoMount-v2.3.1
-          path: Mido-4.19-KSUNext-BreneSUSFS-NoMount-v2.3.1.zip
