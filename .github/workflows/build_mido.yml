@@ -1,4 +1,4 @@
-name: Build Mido 4.19 (BakaSU + BreneSUSFS + NoMount v2.3.1)
+name: Build Mido 4.19 (KSU-Next 33553 + BreneSUSFS + NoMount v2.3.1)
 
 on:
   workflow_dispatch:
@@ -20,7 +20,7 @@ jobs:
       - name: Checkout Kernel Source
         uses: actions/checkout@v4
         with:
-          depth: 1
+          fetch-depth: 1
 
       - name: Setup Neutron Clang
         run: |
@@ -28,17 +28,23 @@ jobs:
           cd $HOME/clang
           bash <(curl -s "https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman") -S
 
-      - name: Integrate BakaSU (Non-GKI)
+      - name: Integrate KernelSU Next (Commit 7ccf6147 / 33553)
         run: |
-          curl -LSs "https://raw.githubusercontent.com/BakaSU-Dev/BakaSU/main/kernel/setup.sh" | bash -s main || \
-          curl -LSs "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh" | bash -s nongki
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/7ccf6147/kernel/setup.sh" | bash -s 7ccf6147
 
-      - name: Integrate SUSFS Core (for BreneSUSFS Module)
+      - name: Integrate SUSFS Core (for BreneSUSFS)
         run: |
           git clone --depth=1 -b kernel-4.19 https://gitlab.com/simonpunk/susfs4ksu.git $HOME/susfs4ksu
+          if [ -d "KernelSU" ] && [ -f "$HOME/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" ]; then
+            (cd KernelSU && patch -p1 --forward < "$HOME/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch") || true
+          fi
           cp $HOME/susfs4ksu/kernel_patches/fs/* fs/
           cp $HOME/susfs4ksu/kernel_patches/include/linux/* include/linux/
-          patch -p1 --forward < $HOME/susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.19.patch || true
+          if ! patch -p1 --forward < $HOME/susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.19.patch; then
+            echo "=== KONFLIK PATCH SUSFS DITEMUKAN ==="
+            find . -name "*.rej" -exec head -n 60 {} +
+            exit 1
+          fi
 
       - name: Integrate NoMount v2.3.1
         run: |
@@ -50,13 +56,24 @@ jobs:
             cp -rn $HOME/nomount/include/* include/ 2>/dev/null || true
           fi
 
-      - name: Configure Defconfig & Features
+      - name: Configure Defconfig & Clean Kernel Name
         run: |
           export ARCH=arm64
           export PATH="$HOME/clang/bin:$PATH"
+          rm -f localversion*
+          sed -i 's/^EXTRAVERSION =.*/EXTRAVERSION =/' Makefile
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 vendor/msm8953-perf_defconfig vendor/mi8953.config
           ./scripts/config --file out/.config \
+            -d LOCALVERSION_AUTO \
+            --set-str LOCALVERSION "-MidoNext" \
+            -e IKCONFIG \
+            -e IKCONFIG_PROC \
+            -e KPROBES \
+            -e HAVE_KPROBES \
+            -e KPROBE_EVENTS \
             -e KSU \
+            -e KSU_KPROBES_HOOK \
+            -e KSU_WITH_KPROBES \
             -e KSU_SUSFS \
             -e KSU_SUSFS_SUS_PATH \
             -e KSU_SUSFS_SUS_MOUNT \
@@ -72,6 +89,8 @@ jobs:
             -e KSU_SUSFS_OPEN_REDIRECT \
             -e NOMOUNT
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+          echo "=== VERIFIKASI KONFIGURASI AKTIF ==="
+          grep -E "CONFIG_(LOCALVERSION|KSU|SUSFS|NOMOUNT|KPROBES|IKCONFIG)" out/.config
 
       - name: Compile Kernel
         run: |
@@ -81,6 +100,9 @@ jobs:
             ARCH=arm64 \
             LLVM=1 \
             LLVM_IAS=1 \
+            LOCALVERSION="-MidoNext" \
+            KBUILD_BUILD_USER="gilangr05" \
+            KBUILD_BUILD_HOST="mido" \
             CC=clang \
             LD=ld.lld \
             AR=llvm-ar \
@@ -94,15 +116,47 @@ jobs:
       - name: Package with AnyKernel3
         run: |
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git $HOME/AnyKernel3
-          sed -i 's/do.devicecheck=1/do.devicecheck=0/g' $HOME/AnyKernel3/anykernel.sh
-          sed -i 's/block=\/dev\/block\/platform\/omap\/omap_hsmmc.0\/by-name\/boot;/block=auto;/g' $HOME/AnyKernel3/anykernel.sh
-          sed -i 's/is_slot_device=0;/is_slot_device=auto;/g' $HOME/AnyKernel3/anykernel.sh
+          cat << 'EOF' > $HOME/AnyKernel3/anykernel.sh
+          ### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
+
+          ### AnyKernel setup
+          properties() { '
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=mido
+          device.name2=Mi8953
+          device.name3=Mi8953v1
+          device.name4=Mi8953v2
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+
+          boot_attributes() {
+          set_perm_recursive 0 0 755 644 $RAMDISK/*;
+          set_perm_recursive 0 0 750 750 $RAMDISK/init* $RAMDISK/sbin;
+          }
+
+          BLOCK=/dev/block/bootdevice/by-name/boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          dump_boot;
+          write_boot;
+          EOF
           cp out/arch/arm64/boot/Image.gz-dtb $HOME/AnyKernel3/
           cd $HOME/AnyKernel3
-          zip -r9 "$GITHUB_WORKSPACE/Mido-4.19-BakaSU-BreneSUSFS-NoMount-v2.3.1.zip" * -x .git README.md *placeholder
+          zip -r9 "$GITHUB_WORKSPACE/Mido-4.19-KSUNext-BreneSUSFS-NoMount-v2.3.1.zip" * -x .git README.md *placeholder
 
       - name: Upload Flashable Kernel Zip
         uses: actions/upload-artifact@v4
         with:
-          name: Mido-4.19-BakaSU-BreneSUSFS-NoMount-v2.3.1
-          path: Mido-4.19-BakaSU-BreneSUSFS-NoMount-v2.3.1.zip
+          name: Mido-4.19-KSUNext-BreneSUSFS-NoMount-v2.3.1
+          path: Mido-4.19-KSUNext-BreneSUSFS-NoMount-v2.3.1.zip
