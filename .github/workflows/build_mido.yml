@@ -41,40 +41,87 @@ jobs:
           if '#include <linux/version.h>' not in s:
               s = '#include <linux/version.h>\n' + s
 
-          def wrap_func_containing(src, needle, cond):
+          def wrap_enclosing_func(src, needle, expected_name, cond):
               idx = src.find(needle)
-              if idx == -1:
-                  return src
-              start = src.rfind('\nstatic ', 0, idx)
-              start = 0 if start == -1 else start + 1
-              brace_open = src.find('{', start)
+              assert idx != -1, f"Tidak menemukan {needle} di {p}"
+
               depth = 0
-              end = -1
-              for i in range(brace_open, len(src)):
-                  if src[i] == '{':
+              last_top_end = 0
+              func_body_open = -1
+              i = 0
+              n = len(src)
+              while i < n:
+                  if src[i:i+2] == '//':
+                      nl = src.find('\n', i)
+                      i = n if nl == -1 else nl + 1
+                      if depth == 0:
+                          last_top_end = i
+                      continue
+                  if src[i:i+2] == '/*':
+                      end_c = src.find('*/', i + 2)
+                      i = n if end_c == -1 else end_c + 2
+                      continue
+                  if src[i] == '"':
+                      i += 1
+                      while i < n and src[i] != '"':
+                          if src[i] == '\\':
+                              i += 1
+                          i += 1
+                      i += 1
+                      continue
+                  if depth == 0 and src[i] == '#' and (i == 0 or src[i-1] == '\n'):
+                      while i < n:
+                          nl = src.find('\n', i)
+                          if nl == -1:
+                              i = n
+                              break
+                          if nl > 0 and src[nl - 1] == '\\':
+                              i = nl + 1
+                          else:
+                              i = nl + 1
+                              break
+                      last_top_end = i
+                      continue
+
+                  ch = src[i]
+                  if ch == '{':
+                      if depth == 0:
+                          func_body_open = i
                       depth += 1
-                  elif src[i] == '}':
+                  elif ch == '}':
                       depth -= 1
                       if depth == 0:
-                          end = i + 1
-                          break
-              assert end != -1, f"Gagal menemukan akhir fungsi untuk {needle}"
-              block = src[start:end]
-              return src[:start] + f"#if {cond}\n{block}\n#endif" + src[end:]
+                          func_body_end = i + 1
+                          if last_top_end <= idx < func_body_end:
+                              raw = src[last_top_end:func_body_end]
+                              ws = len(raw) - len(raw.lstrip('\r\n'))
+                              func_start = last_top_end + ws
+                              sig = src[func_start:func_body_open]
+                              assert expected_name in sig, f"Fungsi tidak cocok: {sig}"
+                              block = src[func_start:func_body_end]
+                              return src[:func_start] + f"#if {cond}\n{block}\n#endif" + src[func_body_end:]
+                          last_top_end = func_body_end
+                  elif ch == ';' and depth == 0:
+                      last_top_end = i + 1
+                  i += 1
 
-          s = wrap_func_containing(s, '->iopoll(', 'LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)')
-          s = re.sub(
+              raise AssertionError(f"Gagal menemukan blok fungsi untuk {needle}")
+
+          s = wrap_enclosing_func(s, '->iopoll(', 'iopoll', 'LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)')
+          s, n1 = re.subn(
               r'([ \t]*p->ops\.iopoll\s*=[^;]+;)',
               r'#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)\n\1\n#endif',
               s, count=1
           )
+          assert n1 == 1, "Gagal membungkus p->ops.iopoll"
 
-          s = wrap_func_containing(s, 'remap_file_range(', 'LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)')
-          s = re.sub(
+          s = wrap_enclosing_func(s, 'remap_file_range(', 'remap_file_range', 'LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)')
+          s, n2 = re.subn(
               r'([ \t]*p->ops\.remap_file_range\s*=[^;]+;)',
               r'#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)\n\1\n#endif',
               s, count=1
           )
+          assert n2 == 1, "Gagal membungkus p->ops.remap_file_range"
 
           with open(p, 'w', encoding='utf-8') as f:
               f.write(s)
@@ -326,7 +373,7 @@ jobs:
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 vendor/msm8953-perf_defconfig vendor/mi8953.config
           ./scripts/config --file out/.config \
             -d LOCALVERSION_AUTO \
-            --set-str LOCALVERSION "-MidoNext" \
+            --set-str LOCALVERSION "-Mido" \
             -e IKCONFIG \
             -e IKCONFIG_PROC \
             -e KPROBES \
@@ -361,7 +408,7 @@ jobs:
             ARCH=arm64 \
             LLVM=1 \
             LLVM_IAS=1 \
-            LOCALVERSION="-MidoNext" \
+            LOCALVERSION="-Mido" \
             KBUILD_BUILD_USER="gilangr05" \
             KBUILD_BUILD_HOST="mido" \
             CC=clang \
