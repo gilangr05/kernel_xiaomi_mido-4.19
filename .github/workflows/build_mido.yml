@@ -52,6 +52,12 @@ jobs:
               with open(p, 'w', encoding='utf-8', errors='surrogateescape') as f:
                   f.write(s)
 
+          def dump_func(s, name):
+              m = re.search(rf'\b{name}\s*\([^;]*?\)\s*\{{', s, flags=re.S)
+              if m:
+                  print(f"--- ISI {name} ---")
+                  print(s[m.start():m.start()+1800])
+
           # 1. include/linux/mount.h (Non-GKI tanpa ANDROID_KABI_RESERVE)
           p = 'include/linux/mount.h'
           s = read_f(p)
@@ -149,38 +155,100 @@ jobs:
               s = s.replace(anchor, hdr, 1)
               print("OK: fs/namespace.c header")
 
-          if os.path.exists('fs/namespace.c.rej'):
-              rej = read_f('fs/namespace.c.rej')
-              hunks = re.split(r'(?m)^@@ .*? @@.*$', rej)[1:]
-              for idx, h in enumerate(hunks, 1):
-                  if '#define CL_COPY_MNT_NS' in h:
-                      continue
-                  lines = [l for l in h.splitlines() if l.startswith((' ', '-', '+'))]
-                  mod_idx = [i for i, l in enumerate(lines) if l.startswith(('-', '+'))]
-                  if not mod_idx:
-                      continue
-                  pre_ctx = '\n'.join(l[1:] for l in lines[:mod_idx[0]] if l.startswith(' '))
-                  core = lines[mod_idx[0]:mod_idx[-1]+1]
-                  old_block = '\n'.join(l[1:] for l in core if l.startswith((' ', '-')))
-                  new_block = '\n'.join(l[1:] for l in core if l.startswith((' ', '+')))
-                  removed = '\n'.join(l[1:] for l in core if l.startswith('-'))
-                  added = '\n'.join(l[1:] for l in core if l.startswith('+'))
+          # 5a. vfs_kern_mount
+          if 'alloc_vfsmnt(name, true, 0)' not in s:
+              pat_vkm = re.compile(r'^([ \t]*)(struct mount \*mnt\s*=\s*|mnt\s*=\s*)alloc_vfsmnt\(([^;]+)\);', re.M)
+              m = pat_vkm.search(s)
+              if not m:
+                  print("GAGAL menemukan alloc_vfsmnt di vfs_kern_mount")
+                  dump_func(s, 'vfs_kern_mount')
+                  sys.exit(1)
+              ind, lhs, arg = m.group(1), m.group(2), m.group(3).strip()
+              decl = f"{ind}struct mount *mnt;\n" if lhs.startswith("struct") else ""
+              rep = (
+                  f"{decl}"
+                  f"#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+                  f"{ind}// For newly created mounts, the only caller process we care is KSU\n"
+                  f"{ind}if (unlikely(susfs_is_current_ksu_domain())) {{\n"
+                  f"{ind}\tmnt = alloc_vfsmnt({arg}, true, 0);\n"
+                  f"{ind}\tgoto bypass_orig_flow;\n"
+                  f"{ind}}}\n"
+                  f"{ind}mnt = alloc_vfsmnt({arg}, false, 0);\n"
+                  f"bypass_orig_flow:\n"
+                  f"#else\n"
+                  f"{ind}mnt = alloc_vfsmnt({arg});\n"
+                  f"#endif"
+              )
+              s = s[:m.start()] + rep + s[m.end():]
+              print("OK: fs/namespace.c vfs_kern_mount")
 
-                  if old_block and old_block in s:
-                      s = s.replace(old_block, new_block, 1)
-                      print(f"OK: fs/namespace.c hunk #{idx} (full)")
-                  elif not removed and pre_ctx and pre_ctx in s:
-                      s = s.replace(pre_ctx, pre_ctx + '\n' + added, 1)
-                      print(f"OK: fs/namespace.c hunk #{idx} (insert after anchor)")
-                  elif removed and pre_ctx and (pre_ctx + '\n' + removed) in s:
-                      s = s.replace(pre_ctx + '\n' + removed, pre_ctx + '\n' + added, 1)
-                      print(f"OK: fs/namespace.c hunk #{idx} (replace with anchor)")
-                  elif removed and removed in s:
-                      s = s.replace(removed, added, 1)
-                      print(f"OK: fs/namespace.c hunk #{idx} (replace target)")
-                  else:
-                      print(f"GAGAL fs/namespace.c hunk #{idx}:\n{h}")
+          # 5b. clone_mnt
+          if 'susfs_last_fake_mnt_id' not in s:
+              pat_cm_call = re.compile(r'^([ \t]*)(struct mount \*mnt\s*=\s*|mnt\s*=\s*)alloc_vfsmnt\(([^;]+)\);', re.M)
+              m = pat_cm_call.search(s)
+              if not m:
+                  print("GAGAL menemukan alloc_vfsmnt di clone_mnt")
+                  dump_func(s, 'clone_mnt')
+                  sys.exit(1)
+              ind, lhs, arg = m.group(1), m.group(2), m.group(3).strip()
+              decl = f"{ind}struct mount *mnt;\n" if lhs.startswith("struct") else ""
+              rep = (
+                  f"{decl}"
+                  f"#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+                  f"{ind}bool is_current_ksu_domain = susfs_is_current_ksu_domain();\n"
+                  f"{ind}bool is_current_zygote_domain = susfs_is_current_zygote_domain();\n"
+                  f"{ind}if (is_current_ksu_domain) {{\n"
+                  f"{ind}\tmnt = alloc_vfsmnt({arg}, true, 0);\n"
+                  f"{ind}\tgoto bypass_orig_flow;\n"
+                  f"{ind}}}\n"
+                  f"{ind}if (likely(is_current_zygote_domain) && !(flag & CL_ZYGOTE_COPY_MNT_NS)) {{\n"
+                  f"{ind}\tmnt = alloc_vfsmnt({arg}, false, old->mnt_id);\n"
+                  f"{ind}\tgoto bypass_orig_flow;\n"
+                  f"{ind}}}\n"
+                  f"{ind}mnt = alloc_vfsmnt({arg}, false, 0);\n"
+                  f"bypass_orig_flow:\n"
+                  f"#else\n"
+                  f"{ind}mnt = alloc_vfsmnt({arg});\n"
+                  f"#endif"
+              )
+              s = s[:m.start()] + rep + s[m.end():]
+
+              pat_parent = re.compile(r'^([ \t]*mnt->mnt_parent\s*=\s*mnt;)', re.M)
+              mp = pat_parent.search(s)
+              if not mp:
+                  print("GAGAL menemukan mnt->mnt_parent = mnt di clone_mnt")
+                  dump_func(s, 'clone_mnt')
+                  sys.exit(1)
+              ind = re.match(r'[ \t]*', mp.group(1)).group(0)
+              hook_parent = (
+                  f"{mp.group(1)}\n\n"
+                  f"#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+                  f"{ind}// If caller process is zygote and not doing unshare, so we just reorder the mnt_id\n"
+                  f"{ind}if (likely(is_current_zygote_domain) && !(flag & CL_ZYGOTE_COPY_MNT_NS)) {{\n"
+                  f"{ind}\tmnt->mnt.susfs_mnt_id_backup = mnt->mnt_id;\n"
+                  f"{ind}\tmnt->mnt_id = current->susfs_last_fake_mnt_id++;\n"
+                  f"{ind}}}\n"
+                  f"#endif"
+              )
+              s = s[:mp.start()] + hook_parent + s[mp.end():]
+              print("OK: fs/namespace.c clone_mnt")
+
+          # 5c. copy_mnt_ns
+          if 'CL_ZYGOTE_COPY_MNT_NS' in s and 'copy_mnt_ns' in s:
+              m_ns = re.search(r'(struct mnt_namespace \*copy_mnt_ns\([^)]*\)\s*\{)(.*?)(\n\})', s, flags=re.S)
+              if m_ns and 'CL_COPY_MNT_NS' not in m_ns.group(2):
+                  body = m_ns.group(2)
+                  body_new, n = re.subn(
+                      r'(\bcopy_tree\s*\([^;]+,\s*)(copy_flags)(\s*\))',
+                      r'\1\2 | CL_COPY_MNT_NS | (susfs_is_current_zygote_domain() ? CL_ZYGOTE_COPY_MNT_NS : 0)\3',
+                      body, count=1
+                  )
+                  if n == 0:
+                      print("GAGAL menemukan copy_tree di copy_mnt_ns")
+                      dump_func(s, 'copy_mnt_ns')
                       sys.exit(1)
+                  s = s[:m_ns.start(2)] + body_new + s[m_ns.end(2):]
+                  print("OK: fs/namespace.c copy_mnt_ns")
 
           write_f(p, s)
           for root, _, files in os.walk('.'):
