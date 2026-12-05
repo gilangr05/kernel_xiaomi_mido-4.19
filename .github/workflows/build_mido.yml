@@ -1,412 +1,58 @@
-name: Build Mido 4.19 (KSU-Next 33214 / v3.3.0 + BreneSUSFS + NoMount v2.3.1)
+name: Build Kernel Mido
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - main # Sesuaikan dengan nama branch utama kamu
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
+
     steps:
-      - name: Free Disk Space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
-          df -h
-
-      - name: Install Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y bc bison build-essential ccache curl flex git libssl-dev libncurses5-dev lzop zip wget python3
-
       - name: Checkout Kernel Source
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          depth: 1
 
-      - name: Setup Neutron Clang
+      - name: Setup Dependencies
         run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache curl flex git libelf-dev libssl-dev lld llvm python3 zip
+
+      - name: Setup Clang Toolchain
+        run: |
+          # Sesuaikan URL jika kamu memakai versi Clang/ZyC/Neutron tertentu
           mkdir -p $HOME/clang
-          cd $HOME/clang
-          bash <(curl -s "https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman") -S
+          curl -L https://github.com/ZyCromerZ/Clang/releases/download/20.0.0git-20250125-release/Clang-20.0.0git-20250125.tar.gz -o clang.tar.gz
+          tar -xzf clang.tar.gz -C $HOME/clang
+          rm clang.tar.gz
 
-      - name: Integrate KernelSU Next (v3.3.0 / 33214)
+      - name: Setup KernelSU-Next
         run: |
-          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/v3.3.0/kernel/setup.sh" | bash -s v3.3.0
-          python3 - << 'PYEOF'
-          import os, re
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s v3.3.0
 
-          p = 'drivers/kernelsu/infra/file_wrapper.c'
-          if not os.path.exists(p):
-              p = 'KernelSU-Next/kernel/infra/file_wrapper.c'
-
-          if os.path.exists(p):
-              with open(p, 'r', encoding='utf-8') as f:
-                  s = f.read()
-
-              if '#include <linux/version.h>' not in s:
-                  s = '#include <linux/version.h>\n' + s
-
-              def wrap_enclosing_func(src, needle, expected_name, cond):
-                  idx = src.find(needle)
-                  if idx == -1:
-                      return src
-
-                  depth = 0
-                  last_top_end = 0
-                  func_body_open = -1
-                  i = 0
-                  n = len(src)
-                  while i < n:
-                      if src[i:i+2] == '//':
-                          nl = src.find('\n', i)
-                          i = n if nl == -1 else nl + 1
-                          if depth == 0:
-                              last_top_end = i
-                          continue
-                      if src[i:i+2] == '/*':
-                          end_c = src.find('*/', i + 2)
-                          i = n if end_c == -1 else end_c + 2
-                          continue
-                      if src[i] == '"':
-                          i += 1
-                          while i < n and src[i] != '"':
-                              if src[i] == '\\':
-                                  i += 1
-                              i += 1
-                          i += 1
-                          continue
-                      if depth == 0 and src[i] == '#' and (i == 0 or src[i-1] == '\n'):
-                          while i < n:
-                              nl = src.find('\n', i)
-                              if nl == -1:
-                                  i = n
-                                  break
-                              if nl > 0 and src[nl - 1] == '\\':
-                                  i = nl + 1
-                              else:
-                                  i = nl + 1
-                                  break
-                          last_top_end = i
-                          continue
-
-                      ch = src[i]
-                      if ch == '{':
-                          if depth == 0:
-                              func_body_open = i
-                          depth += 1
-                      elif ch == '}':
-                          depth -= 1
-                          if depth == 0:
-                              func_body_end = i + 1
-                              if last_top_end <= idx < func_body_end:
-                                  raw = src[last_top_end:func_body_end]
-                                  ws = len(raw) - len(raw.lstrip('\r\n'))
-                                  func_start = last_top_end + ws
-                                  sig = src[func_start:func_body_open]
-                                  if expected_name in sig:
-                                      block = src[func_start:func_body_end]
-                                      return src[:func_start] + f"#if {cond}\n{block}\n#endif" + src[func_body_end:]
-                              last_top_end = func_body_end
-                      elif ch == ';' and depth == 0:
-                          last_top_end = i + 1
-                      i += 1
-                  return src
-
-              if 'iopoll' in s:
-                  s = wrap_enclosing_func(s, '->iopoll(', 'iopoll', 'LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)')
-                  s = re.sub(
-                      r'([ \t]*(?:p->ops\.iopoll\s*=|\.iopoll\s*=)[^;,\n]+[;,])',
-                      r'#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)\n\1\n#endif',
-                      s, count=1
-                  )
-
-              if 'remap_file_range' in s:
-                  s = wrap_enclosing_func(s, 'remap_file_range(', 'remap_file_range', 'LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)')
-                  s = re.sub(
-                      r'([ \t]*(?:p->ops\.remap_file_range\s*=|\.remap_file_range\s*=)[^;,\n]+[;,])',
-                      r'#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)\n\1\n#endif',
-                      s, count=1
-                  )
-
-              with open(p, 'w', encoding='utf-8') as f:
-                  f.write(s)
-              print(f"OK: Patch kompatibilitas Linux 4.19 diterapkan pada {p}")
-          else:
-              print("INFO: file_wrapper.c tidak ditemukan pada v3.3.0, melewati patch wrapper.")
-          PYEOF
-
-      - name: Integrate SUSFS Core (for BreneSUSFS)
+      - name: Fix KernelSU-Next sulog.h
         run: |
-          git clone --depth=1 -b kernel-4.19 https://gitlab.com/simonpunk/susfs4ksu.git $HOME/susfs4ksu
-          if [ -d "KernelSU" ] && [ -f "$HOME/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" ]; then
-            (cd KernelSU && patch -p1 --forward < "$HOME/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch") || true
-          elif [ -d "KernelSU-Next" ] && [ -f "$HOME/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" ]; then
-            (cd KernelSU-Next && patch -p1 --forward < "$HOME/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch") || true
-          fi
-          cp $HOME/susfs4ksu/kernel_patches/fs/* fs/
-          cp $HOME/susfs4ksu/kernel_patches/include/linux/* include/linux/
-          patch -p1 --forward < $HOME/susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.19.patch || true
-          python3 - << 'PYEOF'
-          import os, re, sys, textwrap
+          sed -i --follow-symlinks '1i #include <linux/init.h>' drivers/kernelsu/feature/sulog.h
 
-          def read_f(p):
-              with open(p, 'r', encoding='utf-8', errors='surrogateescape') as f:
-                  return f.read()
+      # =========================================================================
+      # TAHAP ISOLASI: SUSFS & NoMount dimatikan sementara sampai build KSU sukses
+      # =========================================================================
+      # - name: Setup SUSFS & NoMount
+      #   run: |
+      #     # Langkah patch SUSFS / NoMount kamu sebelumnya
 
-          def write_f(p, s):
-              with open(p, 'w', encoding='utf-8', errors='surrogateescape') as f:
-                  f.write(s)
-
-          def dump_func(s, name):
-              m = re.search(rf'\b{name}\s*\([^;]*?\)\s*\{{', s, flags=re.S)
-              if m:
-                  print(f"--- ISI {name} ---")
-                  print(s[m.start():m.start()+1800])
-
-          # 1. include/linux/mount.h (Non-GKI tanpa ANDROID_KABI_RESERVE)
-          p = 'include/linux/mount.h'
-          s = read_f(p)
-          if 'susfs_mnt_id_backup' not in s:
-              s_new, n = re.subn(
-                  r'(struct vfsmount\s*\{.*?)(\}\s*__randomize_layout\s*;|\}\s*;)',
-                  r'\1#ifdef CONFIG_KSU_SUSFS\n\tu64 susfs_mnt_id_backup;\n#endif\n\2',
-                  s, count=1, flags=re.S
-              )
-              assert n == 1, f"Gagal patch {p}"
-              write_f(p, s_new)
-              print(f"OK: {p}")
-
-          # 2. fs/proc/task_mmu.c
-          p = 'fs/proc/task_mmu.c'
-          s = read_f(p)
-          if 'susfs_def.h' not in s:
-              target = '#include <linux/mm_inline.h>' if '#include <linux/mm_inline.h>' in s else '#include <linux/uaccess.h>'
-              assert target in s, f"Gagal menemukan anchor di {p}"
-              s = s.replace(target, target + '\n#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n#include <linux/susfs_def.h>\n#endif', 1)
-              write_f(p, s)
-              print(f"OK: {p}")
-
-          # 3. fs/proc/cmdline.c
-          p = 'fs/proc/cmdline.c'
-          s = read_f(p)
-          if 'susfs_spoof_cmdline_or_bootconfig' not in s:
-              s = s.replace(
-                  'static int cmdline_proc_show(',
-                  '#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\nextern int susfs_spoof_cmdline_or_bootconfig(struct seq_file *m);\n#endif\n\nstatic int cmdline_proc_show(',
-                  1
-              )
-              m = re.search(r'(static int cmdline_proc_show\([^)]*\)\s*\{.*?)(\n\tseq_)', s, flags=re.S)
-              assert m, f"Gagal menemukan seq_ di {p}"
-              hook = '\n#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\n\tif (!susfs_spoof_cmdline_or_bootconfig(m)) {\n\t\tseq_putc(m, \'\\n\');\n\t\treturn 0;\n\t}\n#endif'
-              s = s[:m.end(1)] + hook + s[m.end(1):]
-              write_f(p, s)
-              print(f"OK: {p}")
-
-          # 4. kernel/sys.c
-          p = 'kernel/sys.c'
-          s = read_f(p)
-          if 'susfs_spoof_uname' not in s:
-              s = s.replace(
-                  'SYSCALL_DEFINE1(newuname,',
-                  '#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\nextern void susfs_spoof_uname(struct new_utsname* tmp);\n#endif\nSYSCALL_DEFINE1(newuname,',
-                  1
-              )
-              target = 'memcpy(&tmp, utsname(), sizeof(tmp));'
-              assert target in s, f"Gagal menemukan memcpy di {p}"
-              s = s.replace(
-                  target,
-                  target + '\n#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\n\tsusfs_spoof_uname(&tmp);\n#endif',
-                  1
-              )
-              write_f(p, s)
-              print(f"OK: {p}")
-
-          # 5. fs/namespace.c
-          p = 'fs/namespace.c'
-          s = read_f(p)
-          if 'CL_COPY_MNT_NS' not in s:
-              anchor = '#include "internal.h"'
-              assert anchor in s, f"Gagal menemukan {anchor} di {p}"
-              hdr = textwrap.dedent('''\
-                  #include "internal.h"
-
-                  #if defined(CONFIG_KSU_SUSFS_SUS_MOUNT) || defined(CONFIG_KSU_SUSFS_TRY_UMOUNT)
-                  #include <linux/susfs_def.h>
-                  #endif
-
-                  #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
-                  extern bool susfs_is_current_ksu_domain(void);
-                  extern bool susfs_is_current_zygote_domain(void);
-
-                  static DEFINE_IDA(susfs_mnt_id_ida);
-                  static DEFINE_IDA(susfs_mnt_group_ida);
-
-                  #define CL_ZYGOTE_COPY_MNT_NS BIT(24) /* used by copy_mnt_ns() */
-                  #define CL_COPY_MNT_NS BIT(25) /* used by copy_mnt_ns() */
-                  #endif
-
-                  #ifdef CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT
-                  extern void susfs_auto_add_sus_ksu_default_mount(const char __user *to_pathname);
-                  bool susfs_is_auto_add_sus_ksu_default_mount_enabled = true;
-                  #endif
-                  #ifdef CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT
-                  extern int susfs_auto_add_sus_bind_mount(const char *pathname, struct path *path_target);
-                  bool susfs_is_auto_add_sus_bind_mount_enabled = true;
-                  #endif
-                  #ifdef CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT
-                  extern void susfs_auto_add_try_umount_for_bind_mount(struct path *path);
-                  bool susfs_is_auto_add_try_umount_for_bind_mount_enabled = true;
-                  #endif''')
-              s = s.replace(anchor, hdr, 1)
-              print("OK: fs/namespace.c header")
-
-          # 5a. vfs_kern_mount
-          if 'alloc_vfsmnt(name, true, 0)' not in s:
-              pat_vkm = re.compile(r'^([ \t]*)(struct mount \*mnt\s*=\s*|mnt\s*=\s*)alloc_vfsmnt\(([^;]+)\);', re.M)
-              m = pat_vkm.search(s)
-              if not m:
-                  print("GAGAL menemukan alloc_vfsmnt di vfs_kern_mount")
-                  dump_func(s, 'vfs_kern_mount')
-                  sys.exit(1)
-              ind, lhs, arg = m.group(1), m.group(2), m.group(3).strip()
-              decl = f"{ind}struct mount *mnt;\n" if lhs.startswith("struct") else ""
-              rep = (
-                  f"{decl}"
-                  f"#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
-                  f"{ind}// For newly created mounts, the only caller process we care is KSU\n"
-                  f"{ind}if (unlikely(susfs_is_current_ksu_domain())) {{\n"
-                  f"{ind}\tmnt = alloc_vfsmnt({arg}, true, 0);\n"
-                  f"{ind}\tgoto bypass_orig_flow;\n"
-                  f"{ind}}}\n"
-                  f"{ind}mnt = alloc_vfsmnt({arg}, false, 0);\n"
-                  f"bypass_orig_flow:\n"
-                  f"#else\n"
-                  f"{ind}mnt = alloc_vfsmnt({arg});\n"
-                  f"#endif"
-              )
-              s = s[:m.start()] + rep + s[m.end():]
-              print("OK: fs/namespace.c vfs_kern_mount")
-
-          # 5b. clone_mnt
-          if 'susfs_last_fake_mnt_id' not in s:
-              pat_cm_call = re.compile(r'^([ \t]*)(struct mount \*mnt\s*=\s*|mnt\s*=\s*)alloc_vfsmnt\(([^;]+)\);', re.M)
-              m = pat_cm_call.search(s)
-              if not m:
-                  print("GAGAL menemukan alloc_vfsmnt di clone_mnt")
-                  dump_func(s, 'clone_mnt')
-                  sys.exit(1)
-              ind, lhs, arg = m.group(1), m.group(2), m.group(3).strip()
-              decl = f"{ind}struct mount *mnt;\n" if lhs.startswith("struct") else ""
-              rep = (
-                  f"{decl}"
-                  f"#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
-                  f"{ind}bool is_current_ksu_domain = susfs_is_current_ksu_domain();\n"
-                  f"{ind}bool is_current_zygote_domain = susfs_is_current_zygote_domain();\n"
-                  f"{ind}if (is_current_ksu_domain) {{\n"
-                  f"{ind}\tmnt = alloc_vfsmnt({arg}, true, 0);\n"
-                  f"{ind}\tgoto bypass_orig_flow;\n"
-                  f"{ind}}}\n"
-                  f"{ind}if (likely(is_current_zygote_domain) && !(flag & CL_ZYGOTE_COPY_MNT_NS)) {{\n"
-                  f"{ind}\tmnt = alloc_vfsmnt({arg}, false, old->mnt_id);\n"
-                  f"{ind}\tgoto bypass_orig_flow;\n"
-                  f"{ind}}}\n"
-                  f"{ind}mnt = alloc_vfsmnt({arg}, false, 0);\n"
-                  f"bypass_orig_flow:\n"
-                  f"#else\n"
-                  f"{ind}mnt = alloc_vfsmnt({arg});\n"
-                  f"#endif"
-              )
-              s = s[:m.start()] + rep + s[m.end():]
-
-              pat_parent = re.compile(r'^([ \t]*mnt->mnt_parent\s*=\s*mnt;)', re.M)
-              mp = pat_parent.search(s)
-              if not mp:
-                  print("GAGAL menemukan mnt->mnt_parent = mnt di clone_mnt")
-                  dump_func(s, 'clone_mnt')
-                  sys.exit(1)
-              ind = re.match(r'[ \t]*', mp.group(1)).group(0)
-              hook_parent = (
-                  f"{mp.group(1)}\n\n"
-                  f"#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
-                  f"{ind}// If caller process is zygote and not doing unshare, so we just reorder the mnt_id\n"
-                  f"{ind}if (likely(is_current_zygote_domain) && !(flag & CL_ZYGOTE_COPY_MNT_NS)) {{\n"
-                  f"{ind}\tmnt->mnt.susfs_mnt_id_backup = mnt->mnt_id;\n"
-                  f"{ind}\tmnt->mnt_id = current->susfs_last_fake_mnt_id++;\n"
-                  f"{ind}}}\n"
-                  f"#endif"
-              )
-              s = s[:mp.start()] + hook_parent + s[mp.end():]
-              print("OK: fs/namespace.c clone_mnt")
-
-          # 5c. copy_mnt_ns
-          if 'CL_ZYGOTE_COPY_MNT_NS' in s and 'copy_mnt_ns' in s:
-              m_ns = re.search(r'(struct mnt_namespace \*copy_mnt_ns\([^)]*\)\s*\{)(.*?)(\n\})', s, flags=re.S)
-              if m_ns and 'CL_COPY_MNT_NS' not in m_ns.group(2):
-                  body = m_ns.group(2)
-                  body_new, n = re.subn(
-                      r'(\bcopy_tree\s*\([^;]+,\s*)(copy_flags)(\s*\))',
-                      r'\1\2 | CL_COPY_MNT_NS | (susfs_is_current_zygote_domain() ? CL_ZYGOTE_COPY_MNT_NS : 0)\3',
-                      body, count=1
-                  )
-                  if n == 0:
-                      print("GAGAL menemukan copy_tree di copy_mnt_ns")
-                      dump_func(s, 'copy_mnt_ns')
-                      sys.exit(1)
-                  s = s[:m_ns.start(2)] + body_new + s[m_ns.end(2):]
-                  print("OK: fs/namespace.c copy_mnt_ns")
-
-          write_f(p, s)
-          for root, _, files in os.walk('.'):
-              for fn in files:
-                  if fn.endswith('.rej'):
-                      os.remove(os.path.join(root, fn))
-          print("SEMUA PATCH SUSFS BERHASIL DITERAPKAN!")
-          PYEOF
-
-      - name: Integrate NoMount v2.3.1
+      - name: Configure Defconfig
         run: |
-          git clone --depth=1 -b v2.3.1 https://github.com/maxsteeel/nomount.git $HOME/nomount
-          if [ -f "$HOME/nomount/setup.sh" ]; then
-            bash "$HOME/nomount/setup.sh"
-          else
-            cp -rn $HOME/nomount/fs/* fs/ 2>/dev/null || true
-            cp -rn $HOME/nomount/include/* include/ 2>/dev/null || true
-          fi
-
-      - name: Configure Defconfig & Clean Kernel Name
-        run: |
-          export ARCH=arm64
-          export PATH="$HOME/clang/bin:$PATH"
-          rm -f localversion*
-          sed -i 's/^EXTRAVERSION =.*/EXTRAVERSION =/' Makefile
-          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 vendor/msm8953-perf_defconfig vendor/mi8953.config
+          # Sesuaikan 'mido_defconfig' jika nama defconfig di repo kamu berbeda
+          make O=out ARCH=arm64 mido_defconfig
+          
           ./scripts/config --file out/.config \
-            -d LOCALVERSION_AUTO \
-            --set-str LOCALVERSION "-Mido" \
-            -e IKCONFIG \
-            -e IKCONFIG_PROC \
-            -e KPROBES \
-            -e HAVE_KPROBES \
-            -e KPROBE_EVENTS \
             -e KSU \
-            -e KSU_KPROBES_HOOK \
-            -e KSU_WITH_KPROBES \
-            -e KSU_SUSFS \
-            -e KSU_SUSFS_SUS_PATH \
-            -e KSU_SUSFS_SUS_MOUNT \
-            -e KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT \
-            -e KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT \
-            -e KSU_SUSFS_SUS_KSTAT \
-            -e KSU_SUSFS_TRY_UMOUNT \
-            -e KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT \
-            -e KSU_SUSFS_SPOOF_UNAME \
-            -e KSU_SUSFS_ENABLE_LOG \
-            -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
-            -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
-            -e KSU_SUSFS_OPEN_REDIRECT \
-            -e NOMOUNT
-          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
-          echo "=== VERIFIKASI KONFIGURASI AKTIF ==="
-          grep -E "CONFIG_(LOCALVERSION|KSU|SUSFS|NOMOUNT|KPROBES|IKCONFIG)" out/.config
+            -d KSU_SUSFS \
+            -d NOMOUNT
 
       - name: Compile Kernel
         run: |
@@ -427,41 +73,8 @@ jobs:
             OBJDUMP=llvm-objdump \
             STRIP=llvm-strip
 
-      - name: Package with AnyKernel3
-        run: |
-          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git $HOME/AnyKernel3
-          cat << 'EOF' > $HOME/AnyKernel3/anykernel.sh
-          ### AnyKernel3 Ramdisk Mod Script
-          ## osm0sis @ xda-developers
-
-          ### AnyKernel setup
-          properties() { '
-          do.devicecheck=1
-          do.modules=0
-          do.systemless=1
-          do.cleanup=1
-          do.cleanuponabort=0
-          device.name1=mido
-          device.name2=Mi8953
-          device.name3=Mi8953v1
-          device.name4=Mi8953v2
-          supported.versions=
-          supported.patchlevels=
-          supported.vendorpatchlevels=
-          '; }
-
-          boot_attributes() {
-          set_perm_recursive 0 0 755 644 $RAMDISK/*;
-          set_perm_recursive 0 0 750 750 $RAMDISK/init* $RAMDISK/sbin;
-          }
-
-          BLOCK=/dev/block/bootdevice/by-name/boot;
-          IS_SLOT_DEVICE=0;
-          RAMDISK_COMPRESSION=auto;
-          PATCH_VBMETA_FLAG=auto;
-
-          . tools/ak3-core.sh;
-
-          dump_boot;
-          write_boot;
-          EOF
+      - name: Upload Kernel Image
+        uses: actions/upload-artifact@v4
+        with:
+          name: Image.gz-dtb-Mido
+          path: out/arch/arm64/boot/Image.gz-dtb
