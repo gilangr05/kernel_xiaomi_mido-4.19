@@ -1,0 +1,106 @@
+name: Build Mido 4.19 (BakaSU + BreneSUSFS + NoMount v2.3.1)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Free Disk Space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          df -h
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache curl flex git libssl-dev libncurses5-dev lzop zip wget python3
+
+      - name: Checkout Kernel Source
+        uses: actions/checkout@v4
+        with:
+          depth: 1
+
+      - name: Setup Neutron Clang
+        run: |
+          mkdir -p $HOME/clang
+          cd $HOME/clang
+          bash <(curl -s "https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman") -S
+
+      - name: Integrate BakaSU (Non-GKI)
+        run: |
+          curl -LSs "https://raw.githubusercontent.com/BakaSU-Dev/BakaSU/main/kernel/setup.sh" | bash -s main || \
+          curl -LSs "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh" | bash -s nongki
+
+      - name: Integrate SUSFS Core (for BreneSUSFS Module)
+        run: |
+          git clone --depth=1 -b kernel-4.19 https://gitlab.com/simonpunk/susfs4ksu.git $HOME/susfs4ksu
+          cp $HOME/susfs4ksu/kernel_patches/fs/* fs/
+          cp $HOME/susfs4ksu/kernel_patches/include/linux/* include/linux/
+          patch -p1 --forward < $HOME/susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.19.patch || true
+
+      - name: Integrate NoMount v2.3.1
+        run: |
+          git clone --depth=1 -b v2.3.1 https://github.com/maxsteeel/nomount.git $HOME/nomount
+          if [ -f "$HOME/nomount/setup.sh" ]; then
+            bash "$HOME/nomount/setup.sh"
+          else
+            cp -rn $HOME/nomount/fs/* fs/ 2>/dev/null || true
+            cp -rn $HOME/nomount/include/* include/ 2>/dev/null || true
+          fi
+
+      - name: Configure Defconfig & Features
+        run: |
+          export ARCH=arm64
+          export PATH="$HOME/clang/bin:$PATH"
+          make O=out ARCH=arm64 vendor/msm8953-perf_defconfig vendor/mi8953.config
+          ./scripts/config --file out/.config \
+            -e KSU \
+            -e KSU_SUSFS \
+            -e KSU_SUSFS_SUS_PATH \
+            -e KSU_SUSFS_SUS_MOUNT \
+            -e KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT \
+            -e KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT \
+            -e KSU_SUSFS_SUS_KSTAT \
+            -e KSU_SUSFS_TRY_UMOUNT \
+            -e KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT \
+            -e KSU_SUSFS_SPOOF_UNAME \
+            -e KSU_SUSFS_ENABLE_LOG \
+            -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+            -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+            -e KSU_SUSFS_OPEN_REDIRECT \
+            -e NOMOUNT
+          make O=out ARCH=arm64 olddefconfig
+
+      - name: Compile Kernel
+        run: |
+          export ARCH=arm64
+          export PATH="$HOME/clang/bin:$PATH"
+          make -j$(nproc --all) O=out \
+            ARCH=arm64 \
+            CC=clang \
+            LD=ld.lld \
+            AR=llvm-ar \
+            NM=llvm-nm \
+            OBJCOPY=llvm-objcopy \
+            OBJDUMP=llvm-objdump \
+            STRIP=llvm-strip \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+
+      - name: Package with AnyKernel3
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git $HOME/AnyKernel3
+          sed -i 's/do.devicecheck=1/do.devicecheck=0/g' $HOME/AnyKernel3/anykernel.sh
+          sed -i 's/block=\/dev\/block\/platform\/omap\/omap_hsmmc.0\/by-name\/boot;/block=auto;/g' $HOME/AnyKernel3/anykernel.sh
+          sed -i 's/is_slot_device=0;/is_slot_device=auto;/g' $HOME/AnyKernel3/anykernel.sh
+          cp out/arch/arm64/boot/Image.gz-dtb $HOME/AnyKernel3/
+          cd $HOME/AnyKernel3
+          zip -r9 "$GITHUB_WORKSPACE/Mido-4.19-BakaSU-BreneSUSFS-NoMount-v2.3.1.zip" * -x .git README.md *placeholder
+
+      - name: Upload Flashable Kernel Zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mido-4.19-BakaSU-BreneSUSFS-NoMount-v2.3.1
+          path: Mido-4.19-BakaSU-BreneSUSFS-NoMount-v2.3.1.zip
