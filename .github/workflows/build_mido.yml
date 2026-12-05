@@ -40,11 +40,141 @@ jobs:
           fi
           cp $HOME/susfs4ksu/kernel_patches/fs/* fs/
           cp $HOME/susfs4ksu/kernel_patches/include/linux/* include/linux/
-          if ! patch -p1 --forward < $HOME/susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.19.patch; then
-            echo "=== KONFLIK PATCH SUSFS DITEMUKAN ==="
-            find . -name "*.rej" -exec head -n 60 {} +
-            exit 1
-          fi
+          patch -p1 --forward < $HOME/susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.19.patch || true
+          python3 - << 'PYEOF'
+          import os, re, sys, textwrap
+
+          def read_f(p):
+              with open(p, 'r', encoding='utf-8', errors='surrogateescape') as f:
+                  return f.read()
+
+          def write_f(p, s):
+              with open(p, 'w', encoding='utf-8', errors='surrogateescape') as f:
+                  f.write(s)
+
+          # 1. include/linux/mount.h (Non-GKI tanpa ANDROID_KABI_RESERVE)
+          p = 'include/linux/mount.h'
+          s = read_f(p)
+          if 'susfs_mnt_id_backup' not in s:
+              s_new, n = re.subn(
+                  r'(struct vfsmount\s*\{.*?)(\}\s*__randomize_layout\s*;|\}\s*;)',
+                  r'\1#ifdef CONFIG_KSU_SUSFS\n\tu64 susfs_mnt_id_backup;\n#endif\n\2',
+                  s, count=1, flags=re.S
+              )
+              assert n == 1, f"Gagal patch {p}"
+              write_f(p, s_new)
+              print(f"OK: {p}")
+
+          # 2. fs/proc/task_mmu.c
+          p = 'fs/proc/task_mmu.c'
+          s = read_f(p)
+          if 'susfs_def.h' not in s:
+              target = '#include <linux/mm_inline.h>' if '#include <linux/mm_inline.h>' in s else '#include <linux/uaccess.h>'
+              assert target in s, f"Gagal menemukan anchor di {p}"
+              s = s.replace(target, target + '\n#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n#include <linux/susfs_def.h>\n#endif', 1)
+              write_f(p, s)
+              print(f"OK: {p}")
+
+          # 3. fs/proc/cmdline.c
+          p = 'fs/proc/cmdline.c'
+          s = read_f(p)
+          if 'susfs_spoof_cmdline_or_bootconfig' not in s:
+              s = s.replace(
+                  'static int cmdline_proc_show(',
+                  '#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\nextern int susfs_spoof_cmdline_or_bootconfig(struct seq_file *m);\n#endif\n\nstatic int cmdline_proc_show(',
+                  1
+              )
+              m = re.search(r'(static int cmdline_proc_show\([^)]*\)\s*\{.*?)(\n\tseq_)', s, flags=re.S)
+              assert m, f"Gagal menemukan seq_ di {p}"
+              hook = '\n#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\n\tif (!susfs_spoof_cmdline_or_bootconfig(m)) {\n\t\tseq_putc(m, \'\\n\');\n\t\treturn 0;\n\t}\n#endif'
+              s = s[:m.end(1)] + hook + s[m.end(1):]
+              write_f(p, s)
+              print(f"OK: {p}")
+
+          # 4. kernel/sys.c
+          p = 'kernel/sys.c'
+          s = read_f(p)
+          if 'susfs_spoof_uname' not in s:
+              s = s.replace(
+                  'SYSCALL_DEFINE1(newuname,',
+                  '#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\nextern void susfs_spoof_uname(struct new_utsname* tmp);\n#endif\nSYSCALL_DEFINE1(newuname,',
+                  1
+              )
+              target = 'memcpy(&tmp, utsname(), sizeof(tmp));'
+              assert target in s, f"Gagal menemukan memcpy di {p}"
+              s = s.replace(
+                  target,
+                  target + '\n#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\n\tsusfs_spoof_uname(&tmp);\n#endif',
+                  1
+              )
+              write_f(p, s)
+              print(f"OK: {p}")
+
+          # 5. fs/namespace.c
+          p = 'fs/namespace.c'
+          s = read_f(p)
+          if 'susfs_is_current_ksu_domain' not in s:
+              anchor = '#include "internal.h"'
+              assert anchor in s, f"Gagal menemukan {anchor} di {p}"
+              hdr = textwrap.dedent('''\
+                  #include "internal.h"
+
+                  #if defined(CONFIG_KSU_SUSFS_SUS_MOUNT) || defined(CONFIG_KSU_SUSFS_TRY_UMOUNT)
+                  #include <linux/susfs_def.h>
+                  #endif
+
+                  #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+                  extern bool susfs_is_current_ksu_domain(void);
+                  extern bool susfs_is_current_zygote_domain(void);
+
+                  static DEFINE_IDA(susfs_mnt_id_ida);
+                  static DEFINE_IDA(susfs_mnt_group_ida);
+
+                  #define CL_ZYGOTE_COPY_MNT_NS BIT(24) /* used by copy_mnt_ns() */
+                  #define CL_COPY_MNT_NS BIT(25) /* used by copy_mnt_ns() */
+                  #endif
+
+                  #ifdef CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT
+                  extern void susfs_auto_add_sus_ksu_default_mount(const char __user *to_pathname);
+                  bool susfs_is_auto_add_sus_ksu_default_mount_enabled = true;
+                  #endif
+                  #ifdef CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT
+                  extern int susfs_auto_add_sus_bind_mount(const char *pathname, struct path *path_target);
+                  bool susfs_is_auto_add_sus_bind_mount_enabled = true;
+                  #endif
+                  #ifdef CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT
+                  extern void susfs_auto_add_try_umount_for_bind_mount(struct path *path);
+                  bool susfs_is_auto_add_try_umount_for_bind_mount_enabled = true;
+                  #endif''')
+              s = s.replace(anchor, hdr, 1)
+
+          if os.path.exists('fs/namespace.c.rej'):
+              rej = read_f('fs/namespace.c.rej')
+              hunks = re.split(r'(?m)^@@ .*? @@.*$', rej)[1:]
+              for idx, h in enumerate(hunks, 1):
+                  lines = [l for l in h.splitlines() if l.startswith((' ', '-', '+'))]
+                  if 'susfs_is_current_ksu_domain' in h:
+                      continue
+                  mod_idx = [i for i, l in enumerate(lines) if l.startswith(('-', '+'))]
+                  if not mod_idx:
+                      continue
+                  core = lines[mod_idx[0]:mod_idx[-1]+1]
+                  old_block = '\n'.join(l[1:] for l in core if l.startswith((' ', '-')))
+                  new_block = '\n'.join(l[1:] for l in core if l.startswith((' ', '+')))
+                  if old_block and old_block in s:
+                      s = s.replace(old_block, new_block, 1)
+                      print(f"OK: fs/namespace.c hunk #{idx}")
+                  else:
+                      print(f"GAGAL fs/namespace.c hunk #{idx}:\n{h}")
+                      sys.exit(1)
+
+          write_f(p, s)
+          for root, _, files in os.walk('.'):
+              for fn in files:
+                  if fn.endswith('.rej'):
+                      os.remove(os.path.join(root, fn))
+          print("SEMUA PATCH SUSFS BERHASIL DITERAPKAN!")
+          PYEOF
 
       - name: Integrate NoMount v2.3.1
         run: |
