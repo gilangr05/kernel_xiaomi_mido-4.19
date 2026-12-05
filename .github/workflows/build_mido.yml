@@ -113,7 +113,7 @@ jobs:
           # 5. fs/namespace.c
           p = 'fs/namespace.c'
           s = read_f(p)
-          if 'susfs_is_current_ksu_domain' not in s:
+          if 'CL_COPY_MNT_NS' not in s:
               anchor = '#include "internal.h"'
               assert anchor in s, f"Gagal menemukan {anchor} di {p}"
               hdr = textwrap.dedent('''\
@@ -147,23 +147,37 @@ jobs:
                   bool susfs_is_auto_add_try_umount_for_bind_mount_enabled = true;
                   #endif''')
               s = s.replace(anchor, hdr, 1)
+              print("OK: fs/namespace.c header")
 
           if os.path.exists('fs/namespace.c.rej'):
               rej = read_f('fs/namespace.c.rej')
               hunks = re.split(r'(?m)^@@ .*? @@.*$', rej)[1:]
               for idx, h in enumerate(hunks, 1):
-                  lines = [l for l in h.splitlines() if l.startswith((' ', '-', '+'))]
-                  if 'susfs_is_current_ksu_domain' in h:
+                  if '#define CL_COPY_MNT_NS' in h:
                       continue
+                  lines = [l for l in h.splitlines() if l.startswith((' ', '-', '+'))]
                   mod_idx = [i for i, l in enumerate(lines) if l.startswith(('-', '+'))]
                   if not mod_idx:
                       continue
+                  pre_ctx = '\n'.join(l[1:] for l in lines[:mod_idx[0]] if l.startswith(' '))
                   core = lines[mod_idx[0]:mod_idx[-1]+1]
                   old_block = '\n'.join(l[1:] for l in core if l.startswith((' ', '-')))
                   new_block = '\n'.join(l[1:] for l in core if l.startswith((' ', '+')))
+                  removed = '\n'.join(l[1:] for l in core if l.startswith('-'))
+                  added = '\n'.join(l[1:] for l in core if l.startswith('+'))
+
                   if old_block and old_block in s:
                       s = s.replace(old_block, new_block, 1)
-                      print(f"OK: fs/namespace.c hunk #{idx}")
+                      print(f"OK: fs/namespace.c hunk #{idx} (full)")
+                  elif not removed and pre_ctx and pre_ctx in s:
+                      s = s.replace(pre_ctx, pre_ctx + '\n' + added, 1)
+                      print(f"OK: fs/namespace.c hunk #{idx} (insert after anchor)")
+                  elif removed and pre_ctx and (pre_ctx + '\n' + removed) in s:
+                      s = s.replace(pre_ctx + '\n' + removed, pre_ctx + '\n' + added, 1)
+                      print(f"OK: fs/namespace.c hunk #{idx} (replace with anchor)")
+                  elif removed and removed in s:
+                      s = s.replace(removed, added, 1)
+                      print(f"OK: fs/namespace.c hunk #{idx} (replace target)")
                   else:
                       print(f"GAGAL fs/namespace.c hunk #{idx}:\n{h}")
                       sys.exit(1)
